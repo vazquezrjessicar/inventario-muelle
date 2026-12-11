@@ -1075,7 +1075,7 @@ if (typeof module !== 'undefined') module.exports = Core;
       (can('registrar') ? '<div class="row wrap" style="margin-top:12px"><button class="btn sm" data-reg="SALIDA" data-cod="' + esc(p.codigo) + '">Salida</button><button class="btn sm sec" data-reg="ENTRADA" data-cod="' + esc(p.codigo) + '">Entrada</button>' +
         (can('productos') ? '<button class="btn sm ghost" data-act="editProd" data-cod="' + esc(p.codigo) + '">Editar</button>' : '') + '</div>' : '') + '</div>';
     if (can('verHistorial')) h += '<div class="card"><h2>Últimos movimientos</h2><div class="list">' + (movs.map(function (m) {
-      var d = docs[m.docId] || {}, sg = m.tipo === 'AJUSTE' ? (Number(m.cantidad) > 0 ? '+' : '') : ((Core.TIPOS[m.tipo] || {}).signo > 0 ? '+' : '−');
+      var d = docs[m.docId] || {}, sg = m.tipo === 'AJUSTE' ? (Number(m.cantidad) > 0 ? '+' : '−') : ((Core.TIPOS[m.tipo] || {}).signo > 0 ? '+' : '−');
       return '<div class="it" data-doc="' + esc(m.docId) + '"><div class="grow"><div>' + esc(TIPO_UI[m.tipo].n) + (d.numero ? ' · ' + esc(d.numero) : '') + '</div><div class="tiny muted">' + fdate(m.fecha) + ' · ' + esc(nombreDe(m.usuario)) + (m.estado !== 'REGISTRADO' ? ' · ' + esc(m.estado) : '') + '</div></div>' +
         '<div class="qty">' + sg + nfmt(Math.abs(m.cantidad)) + '</div></div>';
     }).join('') || '<div class="empty small">Sin movimientos en los últimos 120 días.</div>') + '</div></div>';
