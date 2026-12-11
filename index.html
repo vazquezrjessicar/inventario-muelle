@@ -180,7 +180,15 @@ var Core = (function () {
     for (i = 0; i < 8; i++) for (j = 3; j + 1; j--) { var b = (hash[i] >> (j * 8)) & 255; result += ((b < 16) ? 0 : '') + b.toString(16); }
     return result;
   }
-  function pinHash(salt, pin) { return sha256('pin|' + salt + '|' + pin); }
+  function pinHash(salt, pin) { return sha256('pin|' + salt + '|' + pin); } // formato antiguo: solo para migrar
+  // PIN con "pimienta": la clave secreta vive en las propiedades del script, no en la hoja.
+  // Si alguien llegara a ver la hoja, no puede deducir los PIN sin esa clave.
+  function hashPin(secret, salt, pin) { return 'v2$' + sha256('pin2|' + secret + '|' + salt + '|' + pin); }
+  function pinOk(env, u, pin) {
+    var h = str(u.pinHash);
+    if (h.indexOf('v2$') === 0) return hashPin(env.secret, u.salt, pin) === h ? 'ok' : '';
+    return pinHash(u.salt, pin) === h ? 'migrar' : '';
+  }
   function str(v) { return v === null || v === undefined ? '' : String(v).trim(); }
   function num(v) { var n = parseFloat(v); return isNaN(n) ? 0 : n; }
   function round(n) { return Math.round(n * 10000) / 10000; }
@@ -225,17 +233,19 @@ var Core = (function () {
   }
 
   /* ---------------- sesión ---------------- */
-  function makeToken(env, usuario) {
+  // La firma incluye la sal del PIN: al cambiar o restablecer el PIN, todas las sesiones anteriores dejan de servir.
+  function firma(env, usuario, exp, salt) { return sha256('tok2|' + env.secret + '|' + usuario + '|' + exp + '|' + salt).slice(0, 40); }
+  function makeToken(env, u) {
     var exp = Date.parse(env.now) + TOKEN_DIAS * 864e5;
-    return usuario + '.' + exp + '.' + sha256(env.secret + '|' + usuario + '|' + exp).slice(0, 40);
+    return u.usuario + '.' + exp + '.' + firma(env, u.usuario, exp, u.salt);
   }
   function checkToken(db, env, token) {
     var p = str(token).split('.');
-    if (p.length !== 3) err('Sesión no válida. Vuelva a ingresar.', 'sesion');
-    if (sha256(env.secret + '|' + p[0] + '|' + p[1]).slice(0, 40) !== p[2]) err('Sesión no válida. Vuelva a ingresar.', 'sesion');
-    if (Number(p[1]) < Date.parse(env.now)) err('La sesión venció. Vuelva a ingresar con señal.', 'sesion');
+    if (p.length !== 3 || !/^\d{13}$/.test(p[1])) err('Sesión no válida. Vuelva a ingresar.', 'sesion');
     var u = db.find('Usuarios', 'usuario', p[0]);
-    if (!u || u.activo !== 'SI') err('Usuario desactivado.', 'inactivo');
+    if (!u || firma(env, p[0], p[1], u.salt) !== p[2]) err('Sesión no válida. Vuelva a ingresar.', 'sesion');
+    if (Number(p[1]) < Date.parse(env.now)) err('La sesión venció. Vuelva a ingresar con señal.', 'sesion');
+    if (u.activo !== 'SI') err('Usuario desactivado.', 'inactivo');
     return u;
   }
 
@@ -293,25 +303,27 @@ var Core = (function () {
     var u = db.find('Usuarios', 'usuario', str(r.usuario).toLowerCase());
     if (!u || u.activo !== 'SI') err('Usuario o PIN incorrecto.', 'credenciales');
     if (num(u.intentos) >= MAX_INTENTOS) err('Usuario bloqueado por intentos fallidos. Pida al supervisor que restablezca su PIN.', 'bloqueado');
-    if (pinHash(u.salt, str(r.pin)) !== u.pinHash) {
+    var res = pinOk(env, u, str(r.pin));
+    if (!res) {
       db.patch('Usuarios', u, { intentos: num(u.intentos) + 1 });
       log(db, env, u.usuario, 'login.fallido', r.dispositivo || '');
       err('Usuario o PIN incorrecto.', 'credenciales');
     }
     if (num(u.intentos)) db.patch('Usuarios', u, { intentos: 0 });
+    if (res === 'migrar') db.patch('Usuarios', u, { pinHash: hashPin(env.secret, u.salt, str(r.pin)) });
     log(db, env, u.usuario, 'login', r.dispositivo || '');
-    return { token: makeToken(env, u.usuario), user: publicUser(u), salt: u.salt, pinHash: u.pinHash };
+    return { token: makeToken(env, u), user: publicUser(u) };
   }
   function cambiarPin(db, env, u, r) {
-    if (pinHash(u.salt, str(r.pinActual)) !== u.pinHash) err('El PIN actual no es correcto.', 'credenciales');
+    if (!pinOk(env, u, str(r.pinActual))) err('El PIN actual no es correcto.', 'credenciales');
     var p = str(r.pinNuevo);
     if (!/^\d{6}$/.test(p)) err('El PIN nuevo debe tener 6 dígitos.');
     if (/^(\d)\1{5}$/.test(p) || '0123456789'.indexOf(p) >= 0 || '9876543210'.indexOf(p) >= 0) err('Elija un PIN menos obvio (no repetido ni consecutivo).');
     if (p === str(r.pinActual)) err('El PIN nuevo debe ser distinto al actual.');
     var salt = sha256(env.uuid() + env.now).slice(0, 16);
-    db.patch('Usuarios', u, { salt: salt, pinHash: pinHash(salt, p), debeCambiar: 'NO', intentos: 0 });
+    db.patch('Usuarios', u, { salt: salt, pinHash: hashPin(env.secret, salt, p), debeCambiar: 'NO', intentos: 0 });
     log(db, env, u.usuario, 'pin.cambiar', '');
-    return { user: publicUser(u), salt: salt, pinHash: u.pinHash, token: makeToken(env, u.usuario) };
+    return { user: publicUser(u), token: makeToken(env, u) };
   }
 
   function pull(db, env, u) {
@@ -499,7 +511,7 @@ var Core = (function () {
       if (p.rol === ROL.SUP) err('Solo puede haber un supervisor titular. Use Supervisor suplente.');
       var pin = str(op.pinTemporal); if (!/^\d{6}$/.test(pin)) err('El PIN temporal debe tener 6 dígitos.');
       var salt = sha256(env.uuid() + id).slice(0, 16);
-      db.insert('Usuarios', { usuario: id, nombre: str(p.nombre), cargo: str(p.cargo), rol: p.rol, categorias: str(p.categorias), activo: 'SI', salt: salt, pinHash: pinHash(salt, pin), debeCambiar: 'SI', intentos: 0, creado: env.now });
+      db.insert('Usuarios', { usuario: id, nombre: str(p.nombre), cargo: str(p.cargo), rol: p.rol, categorias: str(p.categorias), activo: 'SI', salt: salt, pinHash: hashPin(env.secret, salt, pin), debeCambiar: 'SI', intentos: 0, creado: env.now });
       log(db, env, u.usuario, 'usuario.crear', { usuario: id, rol: p.rol });
       return { estado: 'ok' };
     }
@@ -508,7 +520,7 @@ var Core = (function () {
     if (op.accion === 'resetPin') {
       var pin2 = str(op.pinTemporal); if (!/^\d{6}$/.test(pin2)) err('El PIN temporal debe tener 6 dígitos.');
       var s2 = sha256(env.uuid() + id).slice(0, 16);
-      db.patch('Usuarios', x, { salt: s2, pinHash: pinHash(s2, pin2), debeCambiar: 'SI', intentos: 0 });
+      db.patch('Usuarios', x, { salt: s2, pinHash: hashPin(env.secret, s2, pin2), debeCambiar: 'SI', intentos: 0 });
       log(db, env, u.usuario, 'usuario.resetPin', { usuario: id });
       return { estado: 'ok' };
     }
@@ -592,7 +604,7 @@ var Core = (function () {
   return {
     VERSION: VERSION, SCHEMA: SCHEMA, NUMERIC: NUMERIC, ROL: ROL, ROLES: ROLES, PERMS: PERMS, TIPOS: TIPOS,
     CAT_PREFIJO: CAT_PREFIJO, ESTADOS_PRODUCTO: ESTADOS_PRODUCTO, CUENTA: CUENTA,
-    sha256: sha256, pinHash: pinHash, wrapDb: wrapDb, normalizeRow: normalizeRow, handle: handle, can: can,
+    sha256: sha256, pinHash: pinHash, hashPin: hashPin, wrapDb: wrapDb, normalizeRow: normalizeRow, handle: handle, can: can,
     stockMap: stockMap, prestamosAbiertos: prestamosAbiertos
   };
 })();
@@ -911,6 +923,26 @@ if (typeof module !== 'undefined') module.exports = Core;
     document.getElementById('lb').onclick = go2;
     document.getElementById('lp').onkeydown = function (e) { if (e.key === 'Enter') go2(); };
   }
+  // Verificador local del PIN para entrar sin señal. Se calcula en el celular (PBKDF2, 100 000 vueltas);
+  // el servidor nunca envía su hash del PIN.
+  function hexDe(buf) { return Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+  function derivar(salt, pin) {
+    var sub = window.crypto && window.crypto.subtle;
+    if (!sub) { var h = salt + '|' + pin; for (var i = 0; i < 3000; i++) h = Core.sha256(h + '|' + pin); return Promise.resolve({ v: 3, h: h }); }
+    var enc = new TextEncoder();
+    return sub.importKey('raw', enc.encode(pin), 'PBKDF2', false, ['deriveBits'])
+      .then(function (k) { return sub.deriveBits({ name: 'PBKDF2', salt: enc.encode(salt), iterations: 100000, hash: 'SHA-256' }, k, 256); })
+      .then(function (b) { return { v: 2, h: hexDe(b) }; });
+  }
+  function verificadorLocal(pin) {
+    var salt = uuid();
+    return derivar(salt, pin).then(function (r) { return { v: r.v, salt: salt, hash: r.h }; });
+  }
+  function pinLocalOk(off, pin) {
+    if (!off) return Promise.resolve(false);
+    if (!off.v) return Promise.resolve(Core.pinHash(off.salt, pin) === off.pinHash); // formato anterior
+    return derivar(off.salt, pin).then(function (r) { return r.v === off.v && r.h === off.hash; });
+  }
   function loginErr(m) { var e = document.getElementById('lerr'); if (e) e.innerHTML = '<div class="err-box">' + esc(m) + '</div>'; }
   function doLogin(usuario, pin) {
     if (!usuario || !/^\d{6}$/.test(pin)) return loginErr('Escriba su usuario y su PIN de 6 dígitos.');
@@ -919,11 +951,12 @@ if (typeof module !== 'undefined') module.exports = Core;
     var btn = document.getElementById('lb'); btn.disabled = true; btn.textContent = 'Entrando…';
     api({ action: 'login', usuario: usuario, pin: pin }).then(function (r) {
       if (!r.ok) { btn.disabled = false; btn.textContent = 'Entrar'; return loginErr(r.error); }
-      return startSession(usuario, r);
+      return startSession(usuario, r, pin);
     }, function () {
       btn.disabled = false; btn.textContent = 'Entrar';
       if (!off) return loginErr('Sin señal. El primer ingreso en este celular necesita conexión.');
-      if (Core.pinHash(off.salt, pin) !== off.pinHash) {
+      return pinLocalOk(off, pin).then(function (bien) {
+      if (!bien) {
         off.fallos = (off.fallos || 0) + 1;
         if (off.fallos >= 5) { off.bloqueoHasta = Date.now() + 15 * 60e3; off.fallos = 0; }
         idb.set('cfg', S.cfg); return loginErr('Usuario o PIN incorrecto.');
@@ -934,18 +967,21 @@ if (typeof module !== 'undefined') module.exports = Core;
         S.session = sess; S.locked = false; S.lastActive = Date.now();
         return idb.get('session.snap.' + usuario).then(function (snap) { S.snap = snap || null; idb.set('session', sess); go('inicio', {}, false); });
       });
+      });
     });
   }
-  function startSession(usuario, r) {
+  function startSession(usuario, r, pin) {
+    return verificadorLocal(pin).then(function (ver) {
     var cambio = !S.session || S.session.user.usuario !== usuario;
     S.session = { token: r.token, user: r.user };
     S.cfg.ultimoUsuario = usuario; S.cfg.offline = S.cfg.offline || {};
-    S.cfg.offline[usuario] = { salt: r.salt, pinHash: r.pinHash };
+    S.cfg.offline[usuario] = ver;
     S.locked = false; S.lastActive = Date.now();
     if (cambio) { S.snap = null; S.stack = []; }
     return Promise.all([idb.set('cfg', S.cfg), idb.set('session', S.session), idb.set('session.' + usuario, S.session)]).then(function () {
       S.view = 'inicio'; S.params = {}; render();
       if (r.user.debeCambiar !== 'SI') sync(false);
+    });
     });
   }
   function logout(msg) {
@@ -958,8 +994,12 @@ if (typeof module !== 'undefined') module.exports = Core;
       '<button class="btn block" style="margin-top:16px" id="lb">Desbloquear</button><button class="btn ghost block" id="lo" style="margin-top:8px">Entrar con otro usuario</button></div>';
     var f = function () {
       var off = S.cfg.offline && S.cfg.offline[U().usuario], pin = document.getElementById('lp').value;
-      if (off && Core.pinHash(off.salt, pin) === off.pinHash) { S.locked = false; S.lastActive = Date.now(); render(); sync(false); }
-      else loginErr('PIN incorrecto.');
+      if (off && off.bloqueoHasta && off.bloqueoHasta > Date.now()) return loginErr('Demasiados intentos. Espere unos minutos.');
+      pinLocalOk(off, pin).then(function (bien) {
+        if (bien) { off.fallos = 0; idb.set('cfg', S.cfg); S.locked = false; S.lastActive = Date.now(); render(); sync(false); return; }
+        if (off) { off.fallos = (off.fallos || 0) + 1; if (off.fallos >= 5) { off.bloqueoHasta = Date.now() + 15 * 60e3; off.fallos = 0; } idb.set('cfg', S.cfg); }
+        loginErr('PIN incorrecto.');
+      });
     };
     document.getElementById('lb').onclick = f; document.getElementById('lp').onkeydown = function (e) { if (e.key === 'Enter') f(); };
     document.getElementById('lo').onclick = function () { logout(); };
@@ -984,7 +1024,7 @@ if (typeof module !== 'undefined') module.exports = Core;
       api({ action: 'cambiarPin', token: S.session.token, pinActual: a, pinNuevo: b }).then(function (r) {
         if (!r.ok) { document.getElementById('pb').disabled = false; return err(r.error); }
         toast('PIN actualizado.');
-        return startSession(r.user.usuario, r).then(function () { if (!forzado) back(); });
+        return startSession(r.user.usuario, r, b).then(function () { if (!forzado) back(); });
       }, function () { document.getElementById('pb').disabled = false; err('Necesita señal para cambiar el PIN.'); });
     };
   }

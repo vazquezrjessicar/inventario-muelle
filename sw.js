@@ -1,5 +1,5 @@
 /* Guarda la app en el celular para abrirla sin señal. Los datos van por IndexedDB, no por aquí. */
-var CACHE = 'inventario-mg-v1.0.1';
+var CACHE = 'inventario-mg-v1.0.2';
 var ARCHIVOS = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png'];
 self.addEventListener('install', function (e) { e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ARCHIVOS); }).then(function () { return self.skipWaiting(); })); });
 self.addEventListener('activate', function (e) {
